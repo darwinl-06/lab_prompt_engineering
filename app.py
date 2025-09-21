@@ -1,71 +1,110 @@
-import argparse
-import os
-import tomllib
+# app.py (simple, sin fallback)
+import argparse, os, json
 from pathlib import Path
 
+import tomllib
 from openai import OpenAI
 
-__all__ = ["get_chat_completion"]
+SETTINGS = tomllib.loads(Path("settings.toml").read_text(encoding="utf-8"))
+client = OpenAI(
+    api_key=os.getenv("OPENAI_API_KEY", "ollama"),                
+    base_url=os.getenv("OPENAI_BASE_URL", "http://localhost:11434/v1")  
+)
 
-# Authenticate
-client = OpenAI(api_key=os.getenv("OPENAI_API_KEY"))
+DATA = Path(__file__).parent
 
-# Load settings file
-settings_path = Path("settings.toml")
-with settings_path.open("rb") as settings_file:
-    SETTINGS = tomllib.load(settings_file)
+def _load_json(p): 
+    return json.loads(Path(p).read_text(encoding="utf-8"))
 
+def _load_policy(): 
+    return (DATA / "returns_policy.md").read_text(encoding="utf-8")
 
-def parse_args() -> argparse.Namespace:
-    """Parse command-line input."""
-    parser = argparse.ArgumentParser()
-    parser.add_argument("file_path", type=Path, help="Path to the input file")
-    return parser.parse_args()
+def _order_context(trk: str) -> str:
+    orders = _load_json(DATA / "orders.json")
+    o = next((x for x in orders if x["tracking"] == trk), None)
+    if not o:
+        return f"[ORDERS]\nNo existe el tracking {trk}."
+    return "\n".join([
+        "[ORDERS]",
+        f"tracking={o['tracking']}",
+        f"status={o['status']}",
+        f"eta={o['eta']}",
+        f"carrier={o['carrier']}",
+        f"tracking_url={o['tracking_url']}",
+        f"last_update={o['last_update']}",
+        f"delay_reason={o['delay_reason'] or '—'}",
+    ])
 
+def _return_context(sku: str) -> str:
+    products = _load_json(DATA / "products.json")
+    p = next((x for x in products if x["sku"] == sku), None)
+    if not p:
+        return f"[PRODUCT]\nNo existe el SKU {sku}."
+    return "\n".join([
+        "[PRODUCT]",
+        f"sku={p['sku']}",
+        f"name={p['name']}",
+        f"category={p['category']}",
+        f"returnable={'sí' if p['returnable'] else 'no'}",
+        "\n[POLICY]",
+        _load_policy()
+    ])
 
-def main(args: argparse.Namespace) -> None:
-    file_content = args.file_path.read_text("utf-8")
-    print(get_chat_completion(file_content))
+def _render(template: str, context: str, **vars) -> tuple[str, str]:
+    t = template.replace("{{context}}", context)
+    for k, v in vars.items():
+        t = t.replace(f"{{{{{k}}}}}", str(v))
+    sys, usr = "", t
+    if "SYSTEM:" in t and "USER:" in t:
+        sys = t.split("USER:", 1)[0].replace("SYSTEM:", "").strip()
+        usr = t.split("USER:", 1)[1].strip()
+    return sys, usr
 
-
-def get_chat_completion(content: str) -> str:
-    """Send a request to the /chat/completions endpoint."""
-    response = client.chat.completions.create(
+def _chat(system_msg: str, user_msg: str) -> str:
+    r = client.chat.completions.create(
         model=SETTINGS["general"]["model"],
-        messages=_assemble_chat_messages(content),
         temperature=SETTINGS["general"]["temperature"],
-        seed=12345,  # Doesn't do anything for older models
+        messages=[
+            {"role": "system", "content": system_msg},
+            {"role": "user", "content": user_msg}
+        ]
     )
-    return response.choices[0].message.content
+    return r.choices[0].message.content.strip()
 
+def main():
+    ap = argparse.ArgumentParser(description="EcoMarket – Taller Fase 3 (simple)")
+    sub = ap.add_subparsers(dest="cmd", required=True)
 
-def _assemble_chat_messages(content: str) -> list[dict]:
-    """Combine all messages into a well-formatted list of dicts."""
-    messages = [
-        {"role": "system", "content": SETTINGS["prompts"]["role_prompt"]},
-        {"role": "user", "content": SETTINGS["prompts"]["negative_example"]},
-        {
-            "role": "system",
-            "content": SETTINGS["prompts"]["negative_reasoning"],
-        },
-        {
-            "role": "assistant",
-            "content": SETTINGS["prompts"]["negative_output"],
-        },
-        {"role": "user", "content": SETTINGS["prompts"]["positive_example"]},
-        {
-            "role": "system",
-            "content": SETTINGS["prompts"]["positive_reasoning"],
-        },
-        {
-            "role": "assistant",
-            "content": SETTINGS["prompts"]["positive_output"],
-        },
-        {"role": "user", "content": f">>>>>\n{content}\n<<<<<"},
-        {"role": "user", "content": SETTINGS["prompts"]["instruction_prompt"]},
-    ]
-    return messages
+    o = sub.add_parser("order", help="Consultar estado de pedido")
+    o.add_argument("--tracking", required=True)
 
+    r = sub.add_parser("return", help="Guía de devolución")
+    r.add_argument("--sku", required=True)
+    r.add_argument("--days_since_delivery", type=int, required=True)
+    r.add_argument("--opened", action="store_true")
+
+    args = ap.parse_args()
+    prompts = SETTINGS["prompts"]
+
+    if args.cmd == "order":
+        ctx = _order_context(args.tracking)
+        sys, usr = _render(prompts["order_status"], ctx, tracking=args.tracking)
+        print(_chat(sys, f"{usr}\n\n{ctx}"))
+    else:
+        ctx = _return_context(args.sku)
+        sys, usr = _render(
+            prompts["return_policy"], ctx,
+            sku=args.sku,
+            days_since_delivery=args.days_since_delivery,
+            opened=str(args.opened).lower()
+        )
+        usr = (
+            f"{usr}\n\n[INPUTS]\n"
+            f"sku={args.sku}\n"
+            f"days_since_delivery={args.days_since_delivery}\n"
+            f"abierto={'true' if args.opened else 'false'}\n\n{ctx}"
+        )
+        print(_chat(sys, usr))
 
 if __name__ == "__main__":
-    main(parse_args())
+    main()
